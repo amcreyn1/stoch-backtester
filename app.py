@@ -118,16 +118,27 @@ if run:
             "side": "LONG" if side == 1 else "SHORT",
             "entry": close[i], "exit": close[j],
             "pnl": side * (close[j] - close[i]),
+            "exit_time": df["Datetime"][j],
+            "_i": i, "_j": j,
         })
 
     trading_days = sorted(set(df.loc[in_range, "date"]))
+    bars = df[in_range].set_index("Datetime")
     st.caption(f"{ticker} | {start} to {end} | {len(trading_days)} trading day(s) with data")
+
+    # ---- Buy & hold benchmark: first open of range -> last close of range ----
+    bh_start = float(bars["Open"].iloc[0])
+    bh_end = float(bars["Close"].iloc[-1])
+    bh_ret = (bh_end / bh_start - 1) * 100
+    bh_curve = (bars["Close"] / bh_start - 1) * 100
 
     if not trades:
         st.warning("No trades triggered for these settings.")
+        st.metric("Buy & hold return", f"{bh_ret:.2f}%")
     else:
         t = pd.DataFrame(trades)
         t["net_pnl"] = t["pnl"] - cost          # subtract trading costs
+        t["ret_pct"] = t["net_pnl"] / t["entry"] * 100
         wins = t[t.net_pnl > 0]
         losses = t[t.net_pnl < 0]
 
@@ -143,6 +154,22 @@ if run:
         gross_loss = abs(losses.net_pnl.sum())
         profit_factor = gross_win / gross_loss if gross_loss else float("inf")
 
+        # ---- Strategy returns (full capital deployed on each trade) ----
+        strat_sum_ret = t["ret_pct"].sum()
+        strat_comp_ret = ((1 + t["ret_pct"] / 100).prod() - 1) * 100
+
+        # Overlap check: compounding is only strictly valid with one position at a time
+        overlaps, max_exit = 0, -1
+        for _, r in t.sort_values("_i").iterrows():
+            if r["_i"] <= max_exit:
+                overlaps += 1
+            max_exit = max(max_exit, r["_j"])
+
+        # Time in market
+        bars_in_range = int(in_range.sum())
+        time_in_mkt = min(n_tr * int(hold) / bars_in_range * 100, 100.0)
+
+        # ---- Metrics ----
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Trades", n_tr)
         c2.metric("Win %", f"{win_pct * 100:.1f}%")
@@ -157,6 +184,27 @@ if run:
         e3.metric("Profit factor", "∞" if profit_factor == float("inf") else f"{profit_factor:.2f}")
         e4.metric("Total net P&L / share", f"${t.net_pnl.sum():.4f}")
 
+        st.subheader(f"Strategy vs buy & hold ({ticker})")
+        r1, r2, r3, r4 = st.columns(4)
+        r1.metric("Strategy return (compounded)", f"{strat_comp_ret:.2f}%")
+        r2.metric("Strategy return (sum of trades)", f"{strat_sum_ret:.2f}%")
+        r3.metric("Buy & hold return", f"{bh_ret:.2f}%")
+        diff = strat_comp_ret - bh_ret
+        r4.metric("Strategy minus buy & hold", f"{diff:.2f}%",
+                  delta="strategy ahead" if diff > 0 else "buy & hold ahead",
+                  delta_color="normal" if diff > 0 else "inverse")
+        st.caption(
+            f"Buy & hold: ${bh_start:.2f} (first open) to ${bh_end:.2f} (last close). "
+            f"Strategy was in a position about {time_in_mkt:.1f}% of the time. "
+            "Strategy returns assume the full account is put into each trade, "
+            "net of the cost you entered."
+        )
+        if overlaps > 0:
+            st.warning(f"{overlaps} trade(s) overlap with another open position. "
+                       "The compounded return assumes trades run one after another, so "
+                       "treat it as approximate, or tick 'Only one position at a time' "
+                       "for a cleaner comparison.")
+
         if n_tr < 30:
             st.warning(f"Only {n_tr} trades. This is too small a sample to draw "
                        "conclusions; test more days.")
@@ -165,13 +213,22 @@ if run:
                    f"Breakeven: {n_tr - len(wins) - len(losses)}  |  "
                    f"Cost applied: ${cost:.4f}/share per trade")
 
-        # Cumulative P&L curve
-        st.subheader("Cumulative net P&L per share")
-        t_sorted = t.reset_index(drop=True)
-        t_sorted["cumulative"] = t_sorted["net_pnl"].cumsum()
-        st.line_chart(t_sorted["cumulative"])
+        # ---- Cumulative return chart: strategy vs buy & hold ----
+        te = t.sort_values("exit_time")
+        strat_cum = ((1 + te["ret_pct"] / 100).cumprod() - 1) * 100
+        strat_cum.index = te["exit_time"]
+        strat_cum = strat_cum.groupby(level=0).last()
+        strat_curve = strat_cum.reindex(bh_curve.index.union(strat_cum.index)).ffill().fillna(0.0)
+        strat_curve = strat_curve.reindex(bh_curve.index)
 
-        # Per-day breakdown
+        comp = pd.DataFrame({
+            "Strategy (%)": strat_curve.values,
+            "Buy & hold (%)": bh_curve.values,
+        }, index=bh_curve.index)
+        st.subheader("Cumulative return: strategy vs buy & hold")
+        st.line_chart(comp.reset_index(drop=True))
+
+        # ---- Per-day breakdown ----
         if len(trading_days) > 1:
             st.subheader("Daily breakdown")
             daily = t.groupby("date").agg(
@@ -179,13 +236,18 @@ if run:
                 win_pct=("net_pnl", lambda s: (s > 0).mean() * 100),
                 net_pnl=("net_pnl", "sum"),
                 expectancy=("net_pnl", "mean"),
-            ).round(4)
-            st.dataframe(daily, use_container_width=True)
+                strategy_ret_pct=("ret_pct", "sum"),
+            )
+            day_bh = bars.groupby("date").apply(
+                lambda g: (g["Close"].iloc[-1] / g["Open"].iloc[0] - 1) * 100
+            )
+            daily["buy_hold_pct"] = day_bh.reindex(daily.index)
+            st.dataframe(daily.round(4), use_container_width=True)
 
         st.subheader("All trades")
-        st.dataframe(t, use_container_width=True)
+        st.dataframe(t.drop(columns=["_i", "_j", "exit_time"]), use_container_width=True)
 
-    # Indicator and price charts for one chosen day
+    # ---- Indicator and price charts for one chosen day ----
     st.subheader("Chart a single day")
     chart_day = st.selectbox("Day", trading_days, index=len(trading_days) - 1)
     day_df = df[df["date"] == chart_day].set_index("Datetime")
